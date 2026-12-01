@@ -45,6 +45,25 @@ final class Transaction {
     public ?\Throwable $error = null;
 
     /**
+     * Reject the request promise with a ResponseException for non-2xx status codes
+     * (Browser::withRejectErrorResponse()). Captured from the issuing Browser when the
+     * request is started: transactions settle inside whichever family member scheduled
+     * the shared curl tick, so per-instance configuration must travel with the request
+     * instead of being read from whichever instance happens to settle it.
+     */
+    public bool $obeySuccessCode = true;
+
+    /** Whether the issuing Browser has SSRF protection enabled (CURLE_ABORTED_BY_CALLBACK message) */
+    public bool $ssrfProtection = false;
+
+    /**
+     * Whether the response promise has already been settled while the transfer kept
+     * running. Streaming responses settle at the first body byte; curlTick() must not
+     * settle them (or reconstruct the response) a second time at transfer completion.
+     */
+    public bool $responseSettled = false;
+
+    /**
      * @param \CurlMultiHandle $multi
      * @param CurlHandle $curl
      * @param Deferred $deferred
@@ -162,6 +181,13 @@ final class Transaction {
         unset($this->curl);
         if (is_resource($this->file)) {
             fclose($this->file);
+        } elseif ($this->file instanceof ThroughStream && $this->file->isReadable()) {
+            // A cancelled or aborted transfer must still terminate the consumer's body
+            // stream: 'close' without 'end' (cancellation is not a successful end), so a
+            // consumer waiting on the stream is never left hanging. Transactions settled
+            // by Browser::completeTransaction() have already ended (or errored) the
+            // stream, which the isReadable() guard skips here.
+            $this->file->close();
         }
     }
 

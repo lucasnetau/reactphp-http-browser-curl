@@ -757,9 +757,11 @@ class Browser implements ClientInterface {
                     try {
                         $res = $this->resolveResponse($transaction);
                         $transaction->deferred->resolve($res);
+                        $transaction->responseSettled = true;
                     } catch (Throwable $ex) {
                         if (isset($transaction->deferred)) {
                             $transaction->deferred->reject($ex);
+                            $transaction->responseSettled = true;
                         } else {
                             // transaction already cancelled/closed: nothing will end the stream
                             $responseBody->close();
@@ -871,6 +873,12 @@ class Browser implements ClientInterface {
         });
 
         $transaction = new Transaction($multi, $curl, $deferred, $responseBody, $this->state, !$this->sharedMulti);
+        //Capture the issuing instance's response handling on the transaction: transactions
+        //settle inside whichever family member scheduled the shared curl tick, so
+        //per-instance configuration (withRejectErrorResponse, withSsrfProtection) must
+        //travel with the request instead of being read from the settling instance.
+        $transaction->obeySuccessCode = $this->obeySuccessCode;
+        $transaction->ssrfProtection = $this->ssrfProtection;
         $this->state->inProgress[$curl] = $transaction;
 
         $this->execCurlMulti($multi); //Get it started
@@ -1044,7 +1052,9 @@ class Browser implements ClientInterface {
                             continue;
                         }
                         unset($this->state->inProgress[$handle]);
-                        $stuck->deferred->reject($stuck->error ?? new \RuntimeException("curl_multi_info_read returned error on completion"));
+                        $stuckError = $stuck->error ?? new \RuntimeException("curl_multi_info_read returned error on completion");
+                        self::failResponseBody($stuck, $stuckError);
+                        $stuck->deferred->reject($stuckError);
                         $stuck->close();
                     }
                 }
@@ -1089,6 +1099,11 @@ class Browser implements ClientInterface {
     /**
      * Settle a transaction whose transfer has completed, then release its resources.
      *
+     * Streaming bodies must never emit a successful 'end' for a failed transfer: the
+     * request promise is already settled once headers arrived, so the body stream is
+     * the consumer's only failure signal. A truncated or aborted transfer therefore
+     * emits 'error' followed by 'close' instead.
+     *
      * @param Transaction $transaction
      * @param int $result CURLcode reported by curl_multi_info_read()
      */
@@ -1097,35 +1112,86 @@ class Browser implements ClientInterface {
         $curl = $transaction->curl;
         $deferred = $transaction->deferred;
 
-        if ($transaction->file instanceof ThroughStream) {
-            $transaction->file->end();
-        }
-
         if ($transaction->error !== null) {
-            //a cURL callback aborted the transfer; reject only now, outside the callback
+            //a cURL callback recorded a failure; reject only now, outside the callback
             unset($this->state->inProgress[$curl]);
+            self::failResponseBody($transaction, $transaction->error);
             $deferred->reject($transaction->error);
         } elseif ($result === CURLE_OK) {
-            try {
-                $res = $this->resolveResponse($transaction);
+            if ($transaction->responseSettled) {
+                //streaming response already delivered at the first body byte: end the
+                //body without reconstructing the response a second time
                 unset($this->state->inProgress[$curl]);
-                $deferred->resolve($res);
-            } catch (Throwable $ex) {
-                unset($this->state->inProgress[$curl]);
-                $deferred->reject($ex);
+                self::endResponseBody($transaction);
+            } else {
+                try {
+                    $res = $this->resolveResponse($transaction);
+                    unset($this->state->inProgress[$curl]);
+                    //settle the promise before ending the body: a consumer attaching
+                    //listeners in its promise handler must still observe 'end'/'close',
+                    //which also holds for responses with an empty body
+                    $deferred->resolve($res);
+                    self::endResponseBody($transaction);
+                } catch (Throwable $ex) {
+                    unset($this->state->inProgress[$curl]);
+                    //the transfer itself succeeded (CURLE_OK), so a rejection here is
+                    //status-driven (ResponseException); the fully received body stream
+                    //ends cleanly, after the consumer handler has run
+                    self::endResponseBody($transaction);
+                    $deferred->reject($ex);
+                }
             }
         } else {
             unset($this->state->inProgress[$curl]);
-            if ($result === CURLE_OPERATION_TIMEDOUT) {
-                $deferred->reject(new \RuntimeException('Request timed out after ' . round((hrtime(true) - $transaction->start)/1e+9, 1) . ' seconds'), CURLE_OPERATION_TIMEDOUT);
-            } elseif ($result === CURLE_ABORTED_BY_CALLBACK && $this->ssrfProtection) {
-                //the pre-request callback refused a non-public destination before sending the request
-                $deferred->reject(new \RuntimeException('Request to blocked address ' . (string)curl_getinfo($curl, CURLINFO_PRIMARY_IP) . ' refused', CURLE_ABORTED_BY_CALLBACK));
-            } else {
-                $deferred->reject(new \RuntimeException(curl_strerror($result) ?? ('cURL error ' . $result), $result));
-            }
+            $error = $this->curlFailure($transaction, $result);
+            self::failResponseBody($transaction, $error);
+            $deferred->reject($error);
         }
         $transaction->close();
+    }
+
+    /**
+     * End a successfully completed streaming body: emits 'end' followed by 'close'.
+     */
+    private static function endResponseBody(Transaction $transaction): void
+    {
+        if ($transaction->file instanceof ThroughStream && $transaction->file->isWritable()) {
+            $transaction->file->end();
+        }
+    }
+
+    /**
+     * Signal a failed streaming transfer on the consumer's body stream: emit 'error'
+     * followed by 'close' instead of a successful 'end', so a truncated body can never
+     * be mistaken for a complete one. The promise rejection is unobservable for
+     * streaming requests once headers arrived (the promise is already settled), making
+     * this the consumer's only failure signal.
+     */
+    private static function failResponseBody(Transaction $transaction, Throwable $error): void
+    {
+        $body = $transaction->file;
+        if (!$body instanceof ThroughStream || !$body->isReadable()) {
+            return; //buffered body, or the consumer already closed the stream
+        }
+        $body->emit('error', [$error]);
+        $body->close();
+    }
+
+    /**
+     * Build the exception rejecting the promise for a transfer completed with a cURL error.
+     *
+     * @param int $result CURLcode reported by curl_multi_info_read()
+     */
+    private function curlFailure(Transaction $transaction, int $result): \RuntimeException
+    {
+        if ($result === CURLE_OPERATION_TIMEDOUT) {
+            return new \RuntimeException('Request timed out after ' . round((hrtime(true) - $transaction->start)/1e+9, 1) . ' seconds', CURLE_OPERATION_TIMEDOUT);
+        }
+        if ($result === CURLE_ABORTED_BY_CALLBACK && $transaction->ssrfProtection) {
+            //the pre-request callback refused a non-public destination before sending the request
+            return new \RuntimeException('Request to blocked address ' . (string)curl_getinfo($transaction->curl, CURLINFO_PRIMARY_IP) . ' refused', CURLE_ABORTED_BY_CALLBACK);
+        }
+        return new \RuntimeException(curl_strerror($result) ?? ('cURL error ' . $result), $result);
     }
 
     /**
@@ -1134,7 +1200,6 @@ class Browser implements ClientInterface {
      */
     private function resolveResponse(Transaction $transaction): ResponseInterface
     {
-        $curl = $transaction->curl;
         $responseBody = $transaction->file;
         if (is_resource($responseBody)) {
             stream_set_blocking($responseBody, false);
@@ -1152,8 +1217,7 @@ class Browser implements ClientInterface {
             $body = $responseBody;
         }
 
-        //@TODO implement ReactPHP Browser withRejectErrorResponse support
-        return $this->constructResponseFromCurl($curl, $transaction->headers, $body);
+        return $this->constructResponseFromCurl($transaction, $body);
     }
 
     /**
@@ -1242,12 +1306,13 @@ class Browser implements ClientInterface {
     }
 
     /**
-     * @param CurlHandle $curl
-     * @param string $rawHeaders
+     * @param Transaction $transaction
      * @param ThroughStream|StreamInterface $body
      * @return ResponseInterface
      */
-    private function constructResponseFromCurl(CurlHandle $curl, string $rawHeaders, ThroughStream|StreamInterface $body) : ResponseInterface {
+    private function constructResponseFromCurl(Transaction $transaction, ThroughStream|StreamInterface $body) : ResponseInterface {
+        $curl = $transaction->curl;
+        $rawHeaders = $transaction->headers;
         $info = self::curlInfo($curl);
         $redirectCount = $info['redirect_count'];
         $headers = [];
@@ -1321,7 +1386,7 @@ class Browser implements ClientInterface {
             $httpVersion,
         );
 
-        if ($this->obeySuccessCode && ($code < 200 || $code >= 400)) {
+        if ($transaction->obeySuccessCode && ($code < 200 || $code >= 400)) {
             throw new ResponseException($response);
         }
 
