@@ -852,14 +852,18 @@ class Browser implements ClientInterface {
         });
 
         $deferred = new Deferred(function() use ($curl, &$deferred) {
+            // Detach and tear down the transfer before settling the promise: the
+            // rejection runs downstream handlers synchronously and may resume
+            // consumer fibers, which must not observe an attached cURL handle for a
+            // request that is already gone. The nested $transaction->close()
+            // cancels this deferred in its tail, which is a no-op here because
+            // the canceller is detached while it runs.
             if ($this->state->inProgress->offsetExists($curl)) {
                 $transaction = $this->state->inProgress[$curl];
                 unset($this->state->inProgress[$curl]);
-            }
-            $deferred->reject(new \RuntimeException('Request cancelled'));
-            if (isset($transaction)) {
                 $transaction->close();
             }
+            $deferred->reject(new \RuntimeException('Request cancelled'));
         });
 
         $upload?->on('error', static function (Throwable $error) use ($deferred) {

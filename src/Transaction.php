@@ -95,18 +95,47 @@ final class Transaction {
         unset($this->deferred);
 
         try {
-            if ($this->state->curlCallbackDepth > 0) {
-                // libcurl forbids removing an easy handle from a multi handle from within
-                // any of its callbacks (reachable through streaming response handlers that
-                // call cancelAll()). Keep the transaction alive and let the browser release
-                // the cURL resources once the outermost curl_multi_exec() has returned.
-                $this->state->pendingTeardown[] = $this;
-            } else {
-                $this->closeNow();
-            }
+            $this->releaseCurlHandles();
         } finally {
             // Reject a still-pending request with "Request cancelled"
             $deferred->promise()->cancel();
+        }
+    }
+
+    public function __destruct() {
+        if ($this->closed) {
+            return;
+        }
+
+        // Destroyed mid-flight: release the cURL resources, but do NOT settle the
+        // promise. A transaction whose transfer never completed can only reach
+        // destruction once nothing live references it anymore - any pending consumer
+        // of the request promise keeps the Browser, its in-progress pool and therefore
+        // this instance strongly reachable (promise -> canceller -> Browser ->
+        // inProgress -> transaction). Rejecting here could only ever reach await()
+        // handlers that are as unreachable as the promise itself, and the synchronous
+        // delivery happens inside the collector: resuming such a stale handler throws
+        // FiberError("Cannot resume a fiber that is not suspended"), which
+        // react/promise then reports as an unhandled rejection.
+        $this->closed = true;
+        unset($this->deferred);
+
+        $this->releaseCurlHandles();
+    }
+
+    /**
+     * Queue or perform the cURL teardown, according to whether libcurl callbacks are
+     * currently on the stack.
+     */
+    private function releaseCurlHandles() : void {
+        if ($this->state->curlCallbackDepth > 0) {
+            // libcurl forbids removing an easy handle from a multi handle from within
+            // any of its callbacks (reachable through streaming response handlers that
+            // call cancelAll()). Keep the transaction alive and let the browser release
+            // the cURL resources once the outermost curl_multi_exec() has returned.
+            $this->state->pendingTeardown[] = $this;
+        } else {
+            $this->closeNow();
         }
     }
 
@@ -138,10 +167,6 @@ final class Transaction {
 
     public function isClosed() : bool {
         return $this->closed;
-    }
-
-    public function __destruct() {
-        $this->close();
     }
 
 }
