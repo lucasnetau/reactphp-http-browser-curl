@@ -95,6 +95,50 @@ Local benchmark (`php benchmarks/shared-multi.php`, PHP 8.5 / libcurl 8.23, 5 ru
 
 Tests: `tests/SharedMultiHandleTest.php`.
 
+### Consuming streaming bodies inside coroutines
+`requestStreaming()` hands you an event-emitting body (`ReadableStreamInterface`). Consuming it inside a coroutine requires a "wait for the next event" pattern, and the obvious way to write it is wrong:
+
+```php
+// BROKEN waker
+$waiter->resolve(null); // await() resumes the suspended fiber INSIDE this call:
+                         // the consumer processes its event and installs its NEXT waiter
+$waiter = null;          // ...and only then does this run, clobbering the NEW waiter.
+                         // The next event finds the slot empty and is dropped -> hang.
+```
+
+`Deferred::resolve()` delivers its handlers synchronously (documented react/promise contract) and `React\Async\await()` resumes a suspended fiber inside that very `resolve()` call — so any bookkeeping performed after resolving runs after the resumed fiber has executed arbitrary consumer code. The rule: **complete all bookkeeping on shared state before doing anything that can synchronously re-enter user code — resolve() last.** This failure is timing-dependent and ships easily: an event burst makes it deterministic, sparse events mask it in tests.
+
+`AsyncStreamReader` is the supported primitive so the pattern exists once, with the re-entry edge covered by tests:
+
+```php
+use EdgeTelemetrics\React\Http\AsyncStreamReader;
+use React\Async;
+
+$browser->requestStreaming('GET', $url)->then(function (ResponseInterface $response): void {
+    $reader = AsyncStreamReader::fromResponse($response); // null when the body is buffered
+    React\Async\async(function () use ($reader): void {
+        try {
+            // read() resolves with the next chunk, null once the body completes,
+            // and rejects if the transfer fails mid-body
+            while (null !== ($chunk = React\Async\await($reader->read()))) {
+                // process $chunk ...
+            }
+        } catch (Throwable $e) {
+            // the transfer failed mid-body (truncated response, timeout, ...)
+        }
+    })();
+});
+```
+
+- `read()` buffers events that arrive between reads and delivers them in arrival order; it must be awaited before the next call — a second outstanding `read()` throws a `LogicException`, converting the dangerous misuse (a clobbered or doubled waiter) into a debuggable synchronous error.
+- Chunks that arrived before a failure are delivered first; the failure then rejects every subsequent `read()` with the same error.
+- `'close'` is treated as the universal terminal signal, so a body closed without `'end'` (cancellation) still completes the reader with `null`.
+- `stop()` detaches the reader and settles a pending `read()` with `null`. The reader never closes the body stream — the consumer owns it.
+- Construct the reader promptly (inside the response handler, before the body can complete or fail): a body that already terminated cannot deliver its `'error'` event to a reader attached afterwards.
+- The reader works with any react stream, not only this package's response bodies.
+
+See [examples/23-client-streaming-async-reader.php](/examples/23-client-streaming-async-reader.php) for a runnable line-decoding loop and `tests/AsyncStreamReaderTest.php` for the full contract.
+
 ## Connection Metadata
 ### Connection Timing
 The request/response timing is provided though the header '`ServerTiming`' in the Response object.
